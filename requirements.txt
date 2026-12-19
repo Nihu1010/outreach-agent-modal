@@ -1,0 +1,7 @@
+anthropic>=0.40
+openai>=1.40
+pandas>=2.0
+arize-phoenix-otel>=0.6
+openinference-instrumentation-anthropic>=0.1
+openinference-instrumentation-openai>=0.1
+requests>=2.31

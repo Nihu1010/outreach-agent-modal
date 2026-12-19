@@ -1,0 +1,12 @@
+Subject: Student research on cleanroom operations
+
+Hi {name},
+
+My name is {sender}, a student at Rochester Institute of Technology researching cleanroom operations in industry.
+
+{personal}
+
+Could I ask you for fifteen minutes later this week or next for a short conversation online?
+
+Best,
+{sender}
