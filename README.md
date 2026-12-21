@@ -29,7 +29,7 @@ The workflow's run summary shows the page link.
 
 | File | What it is |
 | --- | --- |
-| `modal_app.py` | The Modal app: functions, GPU server, web page |
+| `modal_app.py` | The Modal app: functions, rate-limit retries, web page |
 | `agent.py` | The agent: router, web research, drafting, rule checks |
 | `evals.py` | The 8 eval checks and LLM-judge prompts |
 | `data/` | 30 synthetic sample contacts, answer key, email templates, past eval rounds |
