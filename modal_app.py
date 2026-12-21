@@ -39,13 +39,55 @@ image = (
     .add_local_dir("data", remote_path="/root/data")
 )
 
+# ---------- Groq free-tier rate limits ----------
+# Free Groq allows about 10 requests a minute per model. When 30 containers start at once they share that
+# limit, so a call that gets "429 rate limit" waits the time Groq asks for (plus a random extra, so the
+# containers don't all retry in the same second) and tries again. Daily limits are not retried.
+
+rate_wait = {"seconds": 0.0}  # time this container spent waiting on rate limits for the current contact
+
+
+def wait_on_rate_limits(max_tries: int = 12):
+    """Wrap agent.llm_json (used by the agent and the judges) with rate-limit retries. agent.py is unchanged."""
+    import random
+    import re
+
+    import agent
+
+    if getattr(agent.llm_json, "retries_rate_limits", False):
+        return
+    original = agent.llm_json
+
+    def llm_json(*args, **kwargs):
+        for attempt in range(max_tries):
+            try:
+                return original(*args, **kwargs)
+            except Exception as e:
+                msg = str(e).lower()
+                daily = "per day" in msg or "(tpd)" in msg or "(rpd)" in msg
+                if not ("429" in msg or "rate limit" in msg) or daily or attempt == max_tries - 1:
+                    raise
+                m = re.search(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)", msg)
+                wait = 10.0
+                if m:
+                    wait = float(m.group(1) or 0) * 60 + float(m.group(2)) / (1000 if m.group(3) == "ms" else 1)
+                wait = min(wait, 60) + random.uniform(1, 8)
+                rate_wait["seconds"] += wait
+                time.sleep(wait)
+
+    llm_json.retries_rate_limits = True
+    agent.llm_json = llm_json
+
+
 # ---------- 1. One contact ----------
 
-@app.function(image=image, secrets=[keys], timeout=300)
+@app.function(image=image, secrets=[keys], timeout=15 * 60)
 def draft(contact: dict) -> dict:
     """Research one contact and draft the email, inside its own Modal container."""
     import agent
 
+    wait_on_rate_limits()
+    rate_wait["seconds"] = 0.0
     agent.last_model_used = ""
     start = time.time()
     try:
@@ -55,7 +97,7 @@ def draft(contact: dict) -> dict:
         out = {"stage": agent.route(str(contact.get("call_notes") or "")), "subject": "", "body": "",
                "message": "", "warnings": [], "sources": [], "error": f"{type(e).__name__}: {str(e)[:300]}"}
     out.update(contact_id=contact.get("contact_id", ""), name=contact.get("name", ""), org=contact.get("org", ""),
-               seconds=round(time.time() - start, 1),
+               seconds=round(time.time() - start, 1), waited=round(rate_wait["seconds"], 1),
                model_used=agent.last_model_used or agent.model())
     return out
 
@@ -69,14 +111,17 @@ def sample_contacts() -> list[dict]:
 # ---------- 2. Batch: all contacts in parallel ----------
 
 @app.function(image=image, secrets=[keys], timeout=30 * 60)
-def batch_job() -> dict:
-    contacts = sample_contacts()
+def batch_job(limit: int = 30) -> dict:
+    contacts = sample_contacts()[:limit]
     start = time.time()
     results = list(draft.map(contacts))  # one container per contact
     wall = time.time() - start
-    one_by_one = sum(r["seconds"] for r in results)  # each contact's own run time, added up
+    # One-by-one estimate: each contact's own run time added up, minus time spent waiting on rate limits
+    # (run alone, one contact at a time stays under the per-minute limit, so it would not wait).
+    one_by_one = sum(r["seconds"] - r["waited"] for r in results)
     return {
         "contacts": len(results),
+        "rate_limit_waits": round(sum(r["waited"] for r in results), 1),
         "parallel_seconds": round(wall, 1),
         "one_by_one_seconds": round(one_by_one, 1),
         "speedup": round(one_by_one / wall, 1) if wall else 0,
@@ -96,6 +141,7 @@ def eval_one(contact: dict) -> list[dict]:
 
     import evals
 
+    wait_on_rate_limits()
     one = Path(f"/tmp/{contact['contact_id']}.csv")
     pd.DataFrame([contact]).to_csv(one, index=False)
     evals.SAMPLE = one
@@ -191,7 +237,7 @@ def web():
     async def start_batch(request: Request):
         req = await request.json()
         check_password(req)
-        call = await batch_job.spawn.aio()
+        call = await batch_job.spawn.aio(10 if str(req.get("size")) == "10" else 30)
         return {"call_id": call.object_id}
 
     @api.post("/api/evals")
@@ -221,9 +267,9 @@ def web():
 # ---------- Command line (optional; the web page does the same) ----------
 
 @app.local_entrypoint()
-def main(contact_id: str = "C01", batch: bool = False, run_evals: bool = False):
+def main(contact_id: str = "C01", batch: bool = False, run_evals: bool = False, size: int = 30):
     if batch:
-        out = batch_job.remote()
+        out = batch_job.remote(size)
         print(f"{out['contacts']} contacts: parallel {out['parallel_seconds']}s vs one-by-one "
               f"{out['one_by_one_seconds']}s ({out['speedup']}x)")
         return
@@ -283,8 +329,11 @@ PAGE = """<!DOCTYPE html>
 </section>
 
 <section>
- <h2>2. Batch: all 30 sample contacts in parallel</h2>
- <p class="muted">Modal's <code>.map()</code> starts one container per contact. "One-by-one" adds up each contact's own run time.</p>
+ <h2>2. Batch: sample contacts in parallel</h2>
+ <p class="muted">Modal's <code>.map()</code> starts one container per contact. "One-by-one" adds up each contact's own run time,
+ without the time spent waiting on the free Groq plan's per-minute limit.</p>
+ <label>Contacts</label><select id="size" style="max-width:240px"><option value="10">First 10 (about 1 minute)</option>
+  <option value="30">All 30 (a few minutes)</option></select>
  <button id="b_batch" onclick="startJob('batch')">Run batch</button>
  <div id="out_batch"></div>
 </section>
@@ -342,9 +391,9 @@ async function runDraft() {
 
 async function startJob(kind) {
   const b = $('b_' + kind), out = $('out_' + kind); b.disabled = true;
-  const stop = timer(out, kind === 'batch' ? 'Running 30 contacts in parallel...' : 'Running evals on 30 contacts in parallel...');
+  const stop = timer(out, kind === 'batch' ? `Running ${$('size').value} contacts in parallel...` : 'Running evals on 30 contacts in parallel...');
   try {
-    const {call_id} = await post('/api/' + kind, {});
+    const {call_id} = await post('/api/' + kind, kind === 'batch' ? {size: $('size').value} : {});
     let r;
     while (true) {
       await new Promise(res => setTimeout(res, 3000));
@@ -363,10 +412,11 @@ function showBatch(r) {
   let h = `<p><span class="stat"><span class="big">${r.parallel_seconds}s</span><br>in parallel on Modal</span>
     <span class="stat"><span class="big">${r.one_by_one_seconds}s</span><br>one-by-one</span>
     <span class="stat"><span class="big">${r.speedup}x</span><br>faster</span></p>
-    <p class="muted">${r.contacts} contacts: ${r.drafted} drafted, ${r.refused} refused (by design, e.g. thin notes), ${r.errors} errors.</p>
-    <table><tr><th>Contact</th><th>Stage</th><th>Time</th><th>Model</th><th>Result</th></tr>`;
+    <p class="muted">${r.contacts} contacts: ${r.drafted} drafted, ${r.refused} refused (by design, e.g. thin notes), ${r.errors} errors.
+    Waited ${r.rate_limit_waits}s in total on Groq's free-plan rate limit.</p>
+    <table><tr><th>Contact</th><th>Stage</th><th>Time</th><th>Rate-limit wait</th><th>Model</th><th>Result</th></tr>`;
   for (const x of r.results) h += `<tr><td>${esc(x.contact_id)} ${esc(x.name)}<br><span class="muted">${esc(x.org)}</span></td>
-    <td>${esc(x.stage)}</td><td>${x.seconds}s</td><td>${esc(x.model_used)}</td>
+    <td>${esc(x.stage)}</td><td>${x.seconds}s</td><td>${x.waited}s</td><td>${esc(x.model_used)}</td>
     <td>${x.error ? '<span class="fail">' + esc(x.error) + '</span>' : x.message ? esc(x.message)
       : '<details><summary>' + esc(x.subject) + '</summary><pre>' + esc(x.body) + '</pre></details>'}</td></tr>`;
   return h + '</table>';
