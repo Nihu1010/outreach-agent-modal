@@ -1,0 +1,74 @@
+# Deploys modal_app.py to Modal every time main changes (like Streamlit's auto-deploy).
+# Needs these repository secrets (Settings > Secrets and variables > Actions):
+#   MODAL_TOKEN_ID, MODAL_TOKEN_SECRET   from modal.com/settings/tokens
+#   GROQ_API_KEY, TAVILY_API_KEY         the same keys the Streamlit app uses
+#   DEMO_PASSWORD (optional)             locks GPU, batch and eval runs on the public page
+name: Deploy to Modal
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-modal
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      DEMO_PASSWORD: ${{ secrets.DEMO_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal
+        run: pip install "modal==1.7.1"
+
+      - name: Check the repository secrets are set
+        run: |
+          missing=""
+          for k in MODAL_TOKEN_ID MODAL_TOKEN_SECRET GROQ_API_KEY TAVILY_API_KEY; do
+            if [ -z "${!k}" ]; then missing="$missing $k"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Add these repository secrets first:$missing"
+            exit 1
+          fi
+
+      - name: Save API keys as the Modal secret "outreach-keys"
+        # Written to a temp file so no key ever appears in the log. LLM_SERVER_KEY is a fresh random
+        # password for the GPU model server, so only this app can call it.
+        run: |
+          python - <<'PY'
+          import json, os, secrets
+          keys = {k: os.environ[k] for k in ("GROQ_API_KEY", "TAVILY_API_KEY")}
+          keys["LLM_SERVER_KEY"] = secrets.token_hex(24)
+          if os.environ.get("DEMO_PASSWORD"):
+              keys["DEMO_PASSWORD"] = os.environ["DEMO_PASSWORD"]
+          with open("/tmp/outreach-keys.json", "w") as f:
+              json.dump(keys, f)
+          PY
+          modal secret create outreach-keys --from-json /tmp/outreach-keys.json --force
+          rm /tmp/outreach-keys.json
+
+      - name: Deploy the app
+        run: modal deploy modal_app.py
+
+      - name: Download the GPU model weights (only slow the first time)
+        run: modal run modal_app.py::download_model
+
+      - name: Show the public link
+        run: |
+          url=$(python -c "import modal; print(modal.Function.from_name('outreach-agent', 'web').get_web_url())")
+          echo "Open the page at: $url"
+          echo "### Open the page at: $url" >> "$GITHUB_STEP_SUMMARY"
