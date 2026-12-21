@@ -56,6 +56,12 @@ def wait_on_rate_limits(max_tries: int = 12):
 
     if getattr(agent.llm_json, "retries_rate_limits", False):
         return
+    if agent.provider() == "groq" and "groq" not in agent._clients:
+        # The OpenAI SDK quietly retries a 429 twice, sleeping as long as Groq asks. That hid rate-limit waits
+        # inside run times. Turn it off so every wait goes through the counted retry below.
+        from openai import OpenAI
+        agent._clients["groq"] = OpenAI(api_key=os.getenv("GROQ_API_KEY"), base_url="https://api.groq.com/openai/v1",
+                                        max_retries=0)
     original = agent.llm_json
 
     def llm_json(*args, **kwargs):
@@ -111,19 +117,27 @@ def sample_contacts() -> list[dict]:
 # ---------- 2. Batch: all contacts in parallel ----------
 
 @app.function(image=image, secrets=[keys], timeout=30 * 60)
-def batch_job(limit: int = 30) -> dict:
+def batch_job(limit: int = 30, measure_one_by_one: bool = False) -> dict:
     contacts = sample_contacts()[:limit]
     start = time.time()
     results = list(draft.map(contacts))  # one container per contact
     wall = time.time() - start
-    # One-by-one estimate: each contact's own run time added up, minus time spent waiting on rate limits
-    # (run alone, one contact at a time stays under the per-minute limit, so it would not wait).
-    one_by_one = sum(r["seconds"] - r["waited"] for r in results)
+    if measure_one_by_one:
+        # Real measurement: the same contacts again, one at a time, waits included.
+        time.sleep(60)  # let the per-minute rate limit reset so the parallel run doesn't slow this one
+        start = time.time()
+        for c in contacts:
+            draft.remote(c)
+        one_by_one, measured = time.time() - start, True
+    else:
+        # Estimate: each contact's own run time added up, minus time spent waiting on rate limits.
+        one_by_one, measured = sum(r["seconds"] - r["waited"] for r in results), False
     return {
         "contacts": len(results),
         "rate_limit_waits": round(sum(r["waited"] for r in results), 1),
         "parallel_seconds": round(wall, 1),
         "one_by_one_seconds": round(one_by_one, 1),
+        "one_by_one_measured": measured,
         "speedup": round(one_by_one / wall, 1) if wall else 0,
         "drafted": sum(1 for r in results if r["body"]),
         "refused": sum(1 for r in results if r["message"]),
@@ -237,7 +251,7 @@ def web():
     async def start_batch(request: Request):
         req = await request.json()
         check_password(req)
-        call = await batch_job.spawn.aio(10 if str(req.get("size")) == "10" else 30)
+        call = await batch_job.spawn.aio(10 if str(req.get("size")) == "10" else 30, bool(req.get("measure")))
         return {"call_id": call.object_id}
 
     @api.post("/api/evals")
@@ -330,10 +344,12 @@ PAGE = """<!DOCTYPE html>
 
 <section>
  <h2>2. Batch: sample contacts in parallel</h2>
- <p class="muted">Modal's <code>.map()</code> starts one container per contact. "One-by-one" adds up each contact's own run time,
- without the time spent waiting on the free Groq plan's per-minute limit.</p>
+ <p class="muted">Modal's <code>.map()</code> starts one container per contact. Tick the box to also run the same contacts
+ one at a time and measure that for real; otherwise one-by-one is estimated from each contact's own run time,
+ without time spent waiting on the free Groq plan's per-minute limit.</p>
  <label>Contacts</label><select id="size" style="max-width:240px"><option value="10">First 10 (about 1 minute)</option>
   <option value="30">All 30 (a few minutes)</option></select>
+ <label><input type="checkbox" id="measure" style="width:auto"> Also measure one-by-one for real (takes longer, uses twice the API quota)</label>
  <button id="b_batch" onclick="startJob('batch')">Run batch</button>
  <div id="out_batch"></div>
 </section>
@@ -391,9 +407,9 @@ async function runDraft() {
 
 async function startJob(kind) {
   const b = $('b_' + kind), out = $('out_' + kind); b.disabled = true;
-  const stop = timer(out, kind === 'batch' ? `Running ${$('size').value} contacts in parallel...` : 'Running evals on 30 contacts in parallel...');
+  const stop = timer(out, kind === 'batch' ? `Running ${$('size').value} contacts in parallel${$('measure').checked ? ', then one by one' : ''}...` : 'Running evals on 30 contacts in parallel...');
   try {
-    const {call_id} = await post('/api/' + kind, kind === 'batch' ? {size: $('size').value} : {});
+    const {call_id} = await post('/api/' + kind, kind === 'batch' ? {size: $('size').value, measure: $('measure').checked} : {});
     let r;
     while (true) {
       await new Promise(res => setTimeout(res, 3000));
@@ -410,7 +426,7 @@ async function startJob(kind) {
 
 function showBatch(r) {
   let h = `<p><span class="stat"><span class="big">${r.parallel_seconds}s</span><br>in parallel on Modal</span>
-    <span class="stat"><span class="big">${r.one_by_one_seconds}s</span><br>one-by-one</span>
+    <span class="stat"><span class="big">${r.one_by_one_seconds}s</span><br>one-by-one (${r.one_by_one_measured ? 'measured' : 'estimated'})</span>
     <span class="stat"><span class="big">${r.speedup}x</span><br>faster</span></p>
     <p class="muted">${r.contacts} contacts: ${r.drafted} drafted, ${r.refused} refused (by design, e.g. thin notes), ${r.errors} errors.
     Waited ${r.rate_limit_waits}s in total on Groq's free-plan rate limit.</p>
