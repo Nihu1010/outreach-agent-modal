@@ -47,7 +47,7 @@ image = (
 
 LLM_MODEL = "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8"  # open weights, non-thinking, strong at JSON
 LLM_NAME = "qwen3-30b"                               # name the API serves it under
-LLM_GPU = "H100"
+LLM_GPU = "L40S"  # 48 GB; fits the FP8 model. H100 needs a payment method on the Modal account
 VLLM_PORT = 8000
 
 vllm_image = (
@@ -401,7 +401,7 @@ PAGE = """<!DOCTYPE html>
  <div class="row">
   <div><label>Agent model</label><select id="model">
    <option value="groq">gpt-oss-120b via Groq API (the model the evals were tuned on)</option>
-   <option value="gpu">Qwen3 30B on a Modal H100 (self-hosted, no rate limits)</option></select></div>
+   <option value="gpu">Qwen3 30B on a Modal L40S (self-hosted, no rate limits)</option></select></div>
   <div id="pwbox"><label>Password (needed for GPU, batch and eval runs)</label><input id="pw" type="password"></div>
  </div>
 </section>
@@ -429,7 +429,7 @@ PAGE = """<!DOCTYPE html>
  <h2>3. Evals: 8 checks on every draft</h2>
  <p class="muted">6 code checks plus 2 LLM-judge checks (grounding, quality). Results are saved to a Modal Volume.</p>
  <label>Judge model</label><select id="judge" style="max-width:480px">
-  <option value="gpu">Qwen3 30B on a Modal H100</option><option value="groq">gpt-oss-20b via Groq API</option></select>
+  <option value="gpu">Qwen3 30B on a Modal L40S</option><option value="groq">gpt-oss-20b via Groq API</option></select>
  <button id="b_evals" onclick="startJob('evals')">Run evals</button>
  <div id="out_evals"></div>
  <details><summary>Past eval runs</summary><div id="hist">Loading...</div></details>
