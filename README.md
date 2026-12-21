@@ -11,11 +11,9 @@ The agent logic (`agent.py`, `evals.py`, `tracing.py`) is copied unchanged from 
 | Draft one contact | `@app.function` container; Groq and Tavily keys come from a Modal Secret |
 | Batch of 30 contacts | `.map()`: one container per contact, timed against running them one by one |
 | Evals | The 8 checks run per contact in parallel; results saved to a Modal Volume |
-| LLM judge | Qwen3 30B (open weights) served with vLLM on an L40S; scales to zero after 5 idle minutes |
-| Model weights | Downloaded once into a Volume, so GPU cold starts skip the download |
 | Web page | FastAPI `@modal.asgi_app` with a public URL; long runs use `spawn()` and polling |
 
-The agent can run on Groq (gpt-oss-120b, the model the evals were tuned on) or on the self-hosted GPU model, picked on the page.
+The agent writes with gpt-oss-120b and the LLM-judge checks use gpt-oss-20b, both through the Groq API. Modal runs everything else: one container per contact, the parallel fan-out, storage and the web endpoint. No GPU is used, so the app runs on Modal's free plan with no card on file.
 
 ## Deploy
 
@@ -23,7 +21,7 @@ The agent can run on Groq (gpt-oss-120b, the model the evals were tuned on) or o
 
 - `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`
 - `GROQ_API_KEY`, `TAVILY_API_KEY`
-- `DEMO_PASSWORD` (optional): locks GPU, batch and eval runs on the public page
+- `DEMO_PASSWORD` (optional): locks batch and eval runs on the public page
 
 The workflow's run summary shows the page link.
 

@@ -6,8 +6,6 @@ agent.py, evals.py and tracing.py are copied unchanged from the original Outreac
   draft          one contact, in its own container (Groq + Tavily keys from a Modal Secret)
   batch_job      all 30 sample contacts at once with .map(), timed against one-by-one
   eval_job       the 8 eval checks on every contact in parallel, saved to a Modal Volume
-  serve_llm      an open-source model (Qwen3 30B) on a Modal GPU, used as the LLM judge
-                 and, optionally, as the agent's own model
   web            a public web page: draft one contact live, run the batch, run the evals
 
 Deployed by .github/workflows/deploy_modal.yml on every push to main.
@@ -24,10 +22,8 @@ import modal
 APP_NAME = "outreach-agent"
 app = modal.App(APP_NAME)
 
-keys = modal.Secret.from_name("outreach-keys")  # GROQ_API_KEY, TAVILY_API_KEY, LLM_SERVER_KEY, DEMO_PASSWORD
+keys = modal.Secret.from_name("outreach-keys")  # GROQ_API_KEY, TAVILY_API_KEY, DEMO_PASSWORD
 eval_runs = modal.Volume.from_name("outreach-eval-runs", create_if_missing=True)
-hf_cache = modal.Volume.from_name("huggingface-cache", create_if_missing=True)
-vllm_cache = modal.Volume.from_name("vllm-cache", create_if_missing=True)
 
 SENDER = "Niharika Ahirekar"
 TOPIC = "cleanroom operations"
@@ -43,90 +39,13 @@ image = (
     .add_local_dir("data", remote_path="/root/data")
 )
 
-# ---------- Open-source LLM on a Modal GPU (vLLM, OpenAI-compatible API) ----------
-
-LLM_MODEL = "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8"  # open weights, non-thinking, strong at JSON
-LLM_NAME = "qwen3-30b"                               # name the API serves it under
-LLM_GPU = "L40S"  # 48 GB; fits the FP8 model. H100 needs a payment method on the Modal account
-VLLM_PORT = 8000
-
-vllm_image = (
-    modal.Image.from_registry("nvidia/cuda:12.9.0-devel-ubuntu22.04", add_python="3.12")
-    .entrypoint([])
-    .uv_pip_install("vllm==0.21.0", "huggingface_hub[hf_xet]")
-    .env({"HF_XET_HIGH_PERFORMANCE": "1"})
-)
-
-
-@app.function(image=vllm_image, volumes={"/root/.cache/huggingface": hf_cache}, timeout=60 * 60)
-def download_model():
-    """Download the model weights into a Volume once, so GPU cold starts skip the download.
-    The deploy workflow runs this after every deploy; it returns fast when the weights are already there."""
-    from huggingface_hub import snapshot_download
-
-    snapshot_download(LLM_MODEL)
-    hf_cache.commit()
-    print("Model weights ready:", LLM_MODEL)
-
-
-@app.function(
-    image=vllm_image,
-    gpu=LLM_GPU,
-    secrets=[keys],
-    volumes={"/root/.cache/huggingface": hf_cache, "/root/.cache/vllm": vllm_cache},
-    scaledown_window=5 * 60,  # GPU shuts down after 5 idle minutes, so it only costs while in use
-    max_containers=1,
-    timeout=60 * 60,
-)
-@modal.concurrent(max_inputs=64)  # one GPU answers many requests at once
-@modal.web_server(port=VLLM_PORT, startup_timeout=15 * 60)
-def serve_llm():
-    import subprocess
-
-    cmd = [
-        "vllm", "serve", LLM_MODEL,
-        "--served-model-name", LLM_NAME,
-        "--host", "0.0.0.0", "--port", str(VLLM_PORT),
-        "--max-model-len", "16384",
-        "--api-key", os.environ["LLM_SERVER_KEY"],
-    ]
-    subprocess.Popen(cmd)
-
-
-def wait_for_llm(timeout_s: int = 15 * 60) -> str:
-    """Wake the GPU server and wait until it answers. Returns its base URL."""
-    import requests
-
-    url = serve_llm.get_web_url().rstrip("/")
-    start = time.time()
-    while time.time() - start < timeout_s:
-        try:
-            if requests.get(f"{url}/health", timeout=120).status_code == 200:
-                return url
-        except requests.RequestException:
-            pass
-        time.sleep(5)
-    raise RuntimeError("The GPU model did not start within 15 minutes. Check the serve_llm logs on modal.com/apps.")
-
-
-def use_model(choice: str, url: str = ""):
-    """Point the unchanged agent at a model. 'groq' = Groq API (default). 'gpu' = our vLLM server.
-    agent.py already supports any OpenAI-compatible API, so this only sets environment variables."""
-    for k in ("LLM_PROVIDER", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
-        os.environ.pop(k, None)
-    if choice == "gpu":
-        os.environ.update(LLM_PROVIDER="openai", OPENAI_BASE_URL=f"{url}/v1",
-                          OPENAI_API_KEY=os.environ["LLM_SERVER_KEY"], OPENAI_MODEL=LLM_NAME)
-
-
 # ---------- 1. One contact ----------
 
 @app.function(image=image, secrets=[keys], timeout=300)
-def draft(contact: dict, model: str = "groq", llm_url: str = "") -> dict:
+def draft(contact: dict) -> dict:
     """Research one contact and draft the email, inside its own Modal container."""
     import agent
 
-    use_model(model, llm_url)
     agent.last_model_used = ""
     start = time.time()
     try:
@@ -137,7 +56,7 @@ def draft(contact: dict, model: str = "groq", llm_url: str = "") -> dict:
                "message": "", "warnings": [], "sources": [], "error": f"{type(e).__name__}: {str(e)[:300]}"}
     out.update(contact_id=contact.get("contact_id", ""), name=contact.get("name", ""), org=contact.get("org", ""),
                seconds=round(time.time() - start, 1),
-               model_used=(LLM_NAME if model == "gpu" else (agent.last_model_used or agent.model())))
+               model_used=agent.last_model_used or agent.model())
     return out
 
 
@@ -150,15 +69,13 @@ def sample_contacts() -> list[dict]:
 # ---------- 2. Batch: all contacts in parallel ----------
 
 @app.function(image=image, secrets=[keys], timeout=30 * 60)
-def batch_job(model: str = "groq") -> dict:
+def batch_job() -> dict:
     contacts = sample_contacts()
-    llm_url = wait_for_llm() if model == "gpu" else ""
     start = time.time()
-    results = list(draft.map(contacts, kwargs={"model": model, "llm_url": llm_url}))  # one container per contact
+    results = list(draft.map(contacts))  # one container per contact
     wall = time.time() - start
     one_by_one = sum(r["seconds"] for r in results)  # each contact's own run time, added up
     return {
-        "model": model,
         "contacts": len(results),
         "parallel_seconds": round(wall, 1),
         "one_by_one_seconds": round(one_by_one, 1),
@@ -172,49 +89,13 @@ def batch_job(model: str = "groq") -> dict:
 
 # ---------- 3. Evals: the 8 checks from evals.py, one container per contact ----------
 
-def api_judge(base_url: str, api_key: str, model: str):
-    """Replacement for evals.judge that asks a given OpenAI-compatible API (our GPU server, or Groq).
-    Same prompts, same verdict handling, same rate-limit retries as evals.judge."""
-    import json
-    import re
-
-    import evals
-    from openai import OpenAI
-
-    client = OpenAI(base_url=base_url, api_key=api_key, timeout=300)
-
-    def ask(prompt: str, content: str) -> dict:
-        resp = client.chat.completions.create(
-            model=model, temperature=0, response_format={"type": "json_object"},
-            messages=[{"role": "system", "content": prompt}, {"role": "user", "content": content}])
-        text = resp.choices[0].message.content or ""
-        match = re.search(r"\{.*\}", text, re.S)
-        return json.loads(match.group(0) if match else text)
-
-    def judge(prompt: str, content: str) -> dict:
-        out = evals.with_retry(ask, prompt, content)
-        out["verdict"] = str(out.get("verdict", "fail")).lower().strip()
-        return out
-
-    return judge
-
-
 @app.function(image=image, secrets=[keys], timeout=15 * 60)
-def eval_one(contact: dict, model: str = "groq", judge: str = "gpu", llm_url: str = "") -> list[dict]:
+def eval_one(contact: dict) -> list[dict]:
     """Run evals.run_evals on a single contact. evals.py is unchanged: we point it at a one-row CSV."""
     import pandas as pd
 
     import evals
 
-    use_model(model, llm_url)
-    if not hasattr(evals, "original_judge"):
-        evals.original_judge = evals.judge  # containers are reused, so keep the original to switch back
-    if judge == "gpu":
-        evals.judge = api_judge(f"{llm_url}/v1", os.environ["LLM_SERVER_KEY"], LLM_NAME)
-    elif model == "gpu":  # agent on our GPU, judge still on Groq
-        evals.judge = api_judge("https://api.groq.com/openai/v1", os.environ["GROQ_API_KEY"], "openai/gpt-oss-20b")
-    else:
-        evals.judge = evals.original_judge
     one = Path(f"/tmp/{contact['contact_id']}.csv")
     pd.DataFrame([contact]).to_csv(one, index=False)
     evals.SAMPLE = one
@@ -226,25 +107,24 @@ def eval_one(contact: dict, model: str = "groq", judge: str = "gpu", llm_url: st
 
 
 @app.function(image=image, secrets=[keys], volumes={EVAL_DIR: eval_runs}, timeout=60 * 60)
-def eval_job(model: str = "groq", judge: str = "gpu") -> dict:
+def eval_job() -> dict:
     import json
 
     import pandas as pd
 
+    import agent
     import evals
 
     contacts = sample_contacts()
-    llm_url = wait_for_llm() if "gpu" in (model, judge) else ""
     start = time.time()
-    rows = [r for rs in eval_one.map(contacts, kwargs={"model": model, "judge": judge, "llm_url": llm_url})
+    rows = [r for rs in eval_one.map(contacts)
             for r in rs]
     wall = time.time() - start
     df = pd.DataFrame(rows)
     summary = evals.summarize(df)
 
     stamp = time.strftime("%Y-%m-%d_%H%M%S")
-    judge_name = LLM_NAME if judge == "gpu" else "openai/gpt-oss-20b"
-    meta = {"run": stamp, "agent_model": model, "judge_model": judge_name, "seconds": round(wall, 1),
+    meta = {"run": stamp, "agent_model": agent.model(), "judge_model": evals.judge_model(), "seconds": round(wall, 1),
             "contacts": len(contacts)}
     Path(EVAL_DIR).mkdir(exist_ok=True)
     summary_rows = json.loads(summary.to_json(orient="records"))  # plain JSON types, NaN -> null
@@ -281,7 +161,7 @@ def web():
     def check_password(req: dict):
         expected = os.getenv("DEMO_PASSWORD", "")
         if expected and not hmac.compare_digest(str(req.get("password", "")), expected):
-            raise HTTPException(403, "Wrong password. Batch and eval runs use paid GPU time and API quota.")
+            raise HTTPException(403, "Wrong password. Batch and eval runs use a lot of the daily API quota.")
 
     @api.get("/", response_class=HTMLResponse)
     def home():
@@ -298,7 +178,6 @@ def web():
     @api.post("/api/draft")
     async def draft_one(request: Request):
         req = await request.json()
-        model = "gpu" if req.get("model") == "gpu" else "groq"
         if req.get("contact_id") in contacts:
             contact = contacts[req["contact_id"]]
         else:
@@ -306,24 +185,20 @@ def web():
             if len(contact["name"].split()) < 2 or not contact["role"] or not contact["org"]:
                 raise HTTPException(400, "Give a full name, a role and a company.")
             contact["contact_id"] = "custom"
-        if model == "gpu":
-            check_password(req)
-        llm_url = (await wait_for_llm_remote.remote.aio()) if model == "gpu" else ""
-        return await draft.remote.aio(contact, model, llm_url)
+        return await draft.remote.aio(contact)
 
     @api.post("/api/batch")
     async def start_batch(request: Request):
         req = await request.json()
         check_password(req)
-        call = await batch_job.spawn.aio("gpu" if req.get("model") == "gpu" else "groq")
+        call = await batch_job.spawn.aio()
         return {"call_id": call.object_id}
 
     @api.post("/api/evals")
     async def start_evals(request: Request):
         req = await request.json()
         check_password(req)
-        call = await eval_job.spawn.aio("gpu" if req.get("model") == "gpu" else "groq",
-                                        "groq" if req.get("judge") == "groq" else "gpu")
+        call = await eval_job.spawn.aio()
         return {"call_id": call.object_id}
 
     @api.get("/api/result/{call_id}")
@@ -343,28 +218,22 @@ def web():
     return api
 
 
-@app.function(image=image, timeout=20 * 60)
-def wait_for_llm_remote() -> str:
-    return wait_for_llm()
-
-
 # ---------- Command line (optional; the web page does the same) ----------
 
 @app.local_entrypoint()
-def main(contact_id: str = "C01", batch: bool = False, run_evals: bool = False, model: str = "groq"):
+def main(contact_id: str = "C01", batch: bool = False, run_evals: bool = False):
     if batch:
-        out = batch_job.remote(model)
+        out = batch_job.remote()
         print(f"{out['contacts']} contacts: parallel {out['parallel_seconds']}s vs one-by-one "
               f"{out['one_by_one_seconds']}s ({out['speedup']}x)")
         return
     if run_evals:
-        out = eval_job.remote(model)
+        out = eval_job.remote()
         for row in out["summary"]:
             print(f"{row['eval']:<26} {row['pass_rate_%']:>4}%  ({row['passed']}/{row['cases']})")
         return
     contact = {c["contact_id"]: c for c in sample_contacts()}[contact_id]
-    llm_url = wait_for_llm_remote.remote() if model == "gpu" else ""
-    result = draft.remote(contact, model, llm_url)
+    result = draft.remote(contact)
     if result["error"]:
         print("Error:", result["error"])
     elif result["message"]:
@@ -397,13 +266,8 @@ PAGE = """<!DOCTYPE html>
 <h1>Outreach Agent on Modal</h1>
 <p class="sub">Researches a contact and drafts a customer-discovery email. Every run below happens in Modal containers.</p>
 
-<section>
- <div class="row">
-  <div><label>Agent model</label><select id="model">
-   <option value="groq">gpt-oss-120b via Groq API (the model the evals were tuned on)</option>
-   <option value="gpu">Qwen3 30B on a Modal L40S (self-hosted, no rate limits)</option></select></div>
-  <div id="pwbox"><label>Password (needed for GPU, batch and eval runs)</label><input id="pw" type="password"></div>
- </div>
+<section id="pwbox">
+ <label>Password (needed for batch and eval runs)</label><input id="pw" type="password" style="max-width:320px">
 </section>
 
 <section>
@@ -427,9 +291,7 @@ PAGE = """<!DOCTYPE html>
 
 <section>
  <h2>3. Evals: 8 checks on every draft</h2>
- <p class="muted">6 code checks plus 2 LLM-judge checks (grounding, quality). Results are saved to a Modal Volume.</p>
- <label>Judge model</label><select id="judge" style="max-width:480px">
-  <option value="gpu">Qwen3 30B on a Modal L40S</option><option value="groq">gpt-oss-20b via Groq API</option></select>
+ <p class="muted">6 code checks plus 2 LLM-judge checks (grounding, quality) on a separate judge model. Results are saved to a Modal Volume.</p>
  <button id="b_evals" onclick="startJob('evals')">Run evals</button>
  <div id="out_evals"></div>
  <details><summary>Past eval runs</summary><div id="hist">Loading...</div></details>
@@ -444,7 +306,7 @@ $('cid').onchange = () => $('custom').style.display = $('cid').value === 'custom
 
 async function post(path, body) {
   const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({...body, model: $('model').value, password: $('pw').value})});
+    body: JSON.stringify({...body, password: $('pw').value})});
   const j = await r.json();
   if (!r.ok) throw new Error(j.detail || r.statusText);
   return j;
@@ -458,7 +320,7 @@ function timer(el, label) {
 
 async function runDraft() {
   const b = $('b_draft'), out = $('out_draft'); b.disabled = true;
-  const stop = timer(out, $('model').value === 'gpu' ? 'Starting GPU if needed, then drafting...' : 'Researching and drafting...');
+  const stop = timer(out, 'Researching and drafting...');
   try {
     const body = $('cid').value === 'custom'
       ? {name: $('c_name').value, role: $('c_role').value, org: $('c_org').value, call_notes: $('c_notes').value}
@@ -482,7 +344,7 @@ async function startJob(kind) {
   const b = $('b_' + kind), out = $('out_' + kind); b.disabled = true;
   const stop = timer(out, kind === 'batch' ? 'Running 30 contacts in parallel...' : 'Running evals on 30 contacts in parallel...');
   try {
-    const {call_id} = await post('/api/' + kind, kind === 'evals' ? {judge: $('judge').value} : {});
+    const {call_id} = await post('/api/' + kind, {});
     let r;
     while (true) {
       await new Promise(res => setTimeout(res, 3000));

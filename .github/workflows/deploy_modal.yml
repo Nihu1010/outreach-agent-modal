@@ -2,7 +2,7 @@
 # Needs these repository secrets (Settings > Secrets and variables > Actions):
 #   MODAL_TOKEN_ID, MODAL_TOKEN_SECRET   from modal.com/settings/tokens
 #   GROQ_API_KEY, TAVILY_API_KEY         the same keys the Streamlit app uses
-#   DEMO_PASSWORD (optional)             locks GPU, batch and eval runs on the public page
+#   DEMO_PASSWORD (optional)             locks batch and eval runs on the public page
 name: Deploy to Modal
 
 on:
@@ -58,13 +58,11 @@ jobs:
           case "$sec" in as-*) ;; *) echo "::error::MODAL_TOKEN_SECRET should start with as- (copy only the token secret)"; exit 1;; esac
 
       - name: Save API keys as the Modal secret "outreach-keys"
-        # Written to a temp file so no key ever appears in the log. LLM_SERVER_KEY is a fresh random
-        # password for the GPU model server, so only this app can call it.
+        # Written to a temp file so no key ever appears in the log.
         run: |
           python - <<'PY'
-          import json, os, secrets
+          import json, os
           keys = {k: os.environ[k] for k in ("GROQ_API_KEY", "TAVILY_API_KEY")}
-          keys["LLM_SERVER_KEY"] = secrets.token_hex(24)
           if os.environ.get("DEMO_PASSWORD"):
               keys["DEMO_PASSWORD"] = os.environ["DEMO_PASSWORD"]
           with open("/tmp/outreach-keys.json", "w") as f:
@@ -75,9 +73,6 @@ jobs:
 
       - name: Deploy the app
         run: modal deploy modal_app.py
-
-      - name: Download the GPU model weights (only slow the first time)
-        run: modal run modal_app.py::download_model
 
       - name: Show the public link
         run: |
